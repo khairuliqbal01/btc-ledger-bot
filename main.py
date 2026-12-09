@@ -76,6 +76,7 @@ class Bot:
         self.eq_peak = 1.0
         self.cooldown_until = -1
         self.pending_switch = None
+        self.switch_step = -10 ** 9
         self.traded = False
         self.entry_streak = {a: 0 for a in ASSETS}
         self.trend_break_streak = 0
@@ -115,6 +116,10 @@ class Bot:
                 if self.held == asset and (self.qty[asset] <= 0 or p.get("pct") == 100):
                     self.held = None
                 self.traded = True
+                if p.get("reason") == "ddguard":
+                    # Start a fresh drawdown episode from post-exit equity, so
+                    # the guard cannot instantly re-fire on the next position.
+                    self.eq_peak = self.equity() / 1e12
         self.pending = keep
 
     def features(self, a):
@@ -142,14 +147,25 @@ class Bot:
 
     def place_buy(self, a, t):
         e = self.equity()
-        spend = e * SIZE // 100
+        if e <= 0:
+            return HOLD
         pend_spend = sum(p["amount"] for p in self.pending if p["side"] == "buy")
-        if spend > self.btc - pend_spend or spend <= 0:
+        avail = self.btc - pend_spend
+        if avail <= 0:
+            return HOLD
+        # A 100% sell can leave dust worth a pBTC or more, making E exceed the
+        # BTC balance; size the buy to what the balance can actually fund
+        # (99% in that case) instead of asking for 100% and being rejected.
+        pct = min(SIZE, avail * 100 // e)
+        if pct < 20:
+            return HOLD
+        spend = e * pct // 100
+        if spend > avail or spend <= 0:
             return HOLD
         self.pending.append({"asset": a, "side": "buy", "amount": spend, "t": t})
-        return {"action": "buy", "pct": SIZE}
+        return {"action": "buy", "pct": pct}
 
-    def place_sell(self, a, t):
+    def place_sell(self, a, t, reason=""):
         e = self.equity()
         want = e * 100 // 100
         q = want * 10 ** 12 // self.latest[a]
@@ -160,7 +176,7 @@ class Bot:
             q = held_qty
         if q <= 0:
             return HOLD
-        self.pending.append({"asset": a, "side": "sell", "amount": q, "t": t, "pct": 100})
+        self.pending.append({"asset": a, "side": "sell", "amount": q, "t": t, "pct": 100, "reason": reason})
         return {"action": "sell", "pct": 100}
 
     def decide(self, line):
@@ -242,12 +258,16 @@ class Bot:
                     ):
                         exit_now, reason = True, "switch"
                         self.pending_switch = b
+                        self.switch_step = step
                         break
             if exit_now:
                 self.exit_step = step
                 if reason == "ddguard":
                     self.cooldown_until = step + COOLDOWN
-                return self.place_sell(asset, t)
+                if reason != "switch":
+                    self.pending_switch = None
+                    self.switch_step = -10 ** 9
+                return self.place_sell(asset, t, reason)
             return HOLD
 
         # Entries, only while flat with no order in flight.
@@ -257,10 +277,23 @@ class Bot:
             return HOLD
 
         if self.pending_switch is not None:
-            if asset == self.pending_switch:
+            # A switch target expires quickly and must still qualify on its
+            # own line; a stale target never bypasses the entry checks.
+            if step > self.switch_step + 8:
                 self.pending_switch = None
-                return self.place_buy(asset, t)
-            return HOLD
+            elif asset == self.pending_switch:
+                target = self.pending_switch
+                self.pending_switch = None
+                if (
+                    fa
+                    and fa["trend"]
+                    and fa["score"] > HURDLE
+                    and self.entry_streak[target] >= CONFIRM_N
+                ):
+                    return self.place_buy(asset, t)
+                return HOLD
+            else:
+                return HOLD
 
         best, bestf = None, None
         for b in ASSETS:
