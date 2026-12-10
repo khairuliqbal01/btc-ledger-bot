@@ -206,6 +206,10 @@ class Bot:
         if self.cur_t != t:
             self.cur_t = t
             self.step += 1
+            # An order whose fill step has passed without its asset's line was
+            # rejected by the server (no candle at the next step); drop it so
+            # its spend stops reserving the BTC balance.
+            self.pending = [p for p in self.pending if p["t"] + STEP_MS >= t]
         step = self.step
 
         self.process_fills(asset, t, open_px)
@@ -218,8 +222,19 @@ class Bot:
         else:
             self.ema[asset] = px
 
+        # The server fills every order of a step at the next step's opens
+        # before that step's first line, but this bot only learns each open
+        # on that asset's own line. While a fill due this step is still
+        # unprocessed (its asset's line comes later this step), equity()
+        # is stale: a buy sized from it could be rejected by the server
+        # while the bot books it as filled, leaving a ghost position.
+        # Defer buy decisions and the drawdown guard until the next step;
+        # trailing/hard/trend exits use this asset's own price and sell
+        # the whole position either way, so they stay exact.
+        defer = any(p["t"] + STEP_MS == t for p in self.pending)
+
         eq = self.equity() / 1e12
-        if eq > self.eq_peak:
+        if not defer and eq > self.eq_peak:
             self.eq_peak = eq
         eq_dd = 1.0 - eq / self.eq_peak if self.eq_peak > 0 else 0.0
 
@@ -238,7 +253,7 @@ class Bot:
                 exit_now = True
             elif px <= self.entry_px[asset] * (1 - HARD_STOP):
                 exit_now = True
-            elif eq_dd >= DD_BUDGET:
+            elif eq_dd >= DD_BUDGET and not defer:
                 exit_now = True
                 self.cooldown_until = step + COOLDOWN
             elif not fa["trend"] and fa["mom_slow"] < 0:
@@ -249,6 +264,8 @@ class Bot:
 
         # Entries for this asset, only with no order of its own in flight.
         if any(p["asset"] == asset for p in self.pending):
+            return HOLD
+        if defer:
             return HOLD
 
         if not self.traded and step >= FORCE_STEP:
